@@ -44,7 +44,7 @@ try {
     '--linux', 'dir', '--x64', '--publish', 'never',
     `--config.directories.output=${join(scratch, 'electron')}`
   ])
-  const target = join(scratch, 'rust')
+  const target = resolve('daemon/target')
   run('cargo', ['build', '--release', '--locked', '--manifest-path', 'daemon/Cargo.toml', '--target-dir', target])
 
   const root = join(scratch, 'package')
