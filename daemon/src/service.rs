@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use zeroize::{Zeroize, Zeroizing};
 
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
@@ -186,6 +186,13 @@ pub fn run() -> io::Result<()> {
     let signals = ShutdownSignals::new()?;
     let paths = paths::init()?;
     paths::prepare(paths)?;
+    if paths.layout == paths::Layout::System {
+        match fs::remove_file(paths.tunnel_config()) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
     let socket = paths.socket();
     prepare_socket(&socket)?;
     let listener = UnixListener::bind(&socket)?;
@@ -201,6 +208,7 @@ pub fn run() -> io::Result<()> {
     let manager = Arc::new(Mutex::new(tunnel));
 
     let stopping = Arc::new(AtomicBool::new(false));
+    let mut next_package_check = Instant::now();
     loop {
         if signals.requested()? {
             stopping.store(true, Ordering::Release);
@@ -211,6 +219,20 @@ pub fn run() -> io::Result<()> {
                 .map_err(|error| io::Error::other(error.message()))?;
             fs::remove_file(&socket)?;
             return Ok(());
+        }
+        if paths.layout == paths::Layout::System && Instant::now() >= next_package_check {
+            next_package_check = Instant::now() + Duration::from_secs(2);
+            if paths.system_conflicts_with_snap()
+                && let Err(error) = manager
+                    .lock()
+                    .map_err(|_| io::Error::other("tunnel manager lock poisoned"))?
+                    .remove_system_tunnel()
+            {
+                eprintln!(
+                    "k1vpnd: could not release the Debian tunnel: {}",
+                    error.message()
+                );
+            }
         }
         let (mut stream, _) = match listener.accept() {
             Ok(connection) => connection,
@@ -235,4 +257,21 @@ pub fn run() -> io::Result<()> {
             }
         });
     }
+}
+
+pub fn remove_system_tunnel() -> io::Result<()> {
+    let paths = paths::init()?;
+    if paths.layout != paths::Layout::System || !nix::unistd::geteuid().is_root() {
+        return Err(io::Error::other(
+            "system cleanup requires root outside a Snap",
+        ));
+    }
+    if UnixStream::connect(paths.socket()).is_ok() {
+        return Err(io::Error::other(
+            "stop the K1VPN system service before cleanup",
+        ));
+    }
+    TunnelManager::new(RecoveryJournal::production())
+        .remove_system_tunnel()
+        .map_err(|error| io::Error::other(error.message()))
 }

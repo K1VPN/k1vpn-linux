@@ -23,6 +23,7 @@
     "build": "npm run typecheck && npm test && electron-vite build",
     "snap:prepare": "node scripts/prepare-snap.mjs",
     "package:snap": "node scripts/build-snap.mjs",
+    "package:deb": "node scripts/build-deb.mjs",
     "daemon:check": "cargo check --locked --manifest-path daemon/Cargo.toml",
     "daemon:test": "cargo test --locked --manifest-path daemon/Cargo.toml",
     "postinstall": "install-electron"

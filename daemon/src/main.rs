@@ -32,7 +32,14 @@ fn main() -> ExitCode {
 
     #[cfg(unix)]
     {
-        match service::run() {
+        let result = if std::env::args().nth(1).as_deref() == Some("--remove-system-tunnel")
+            && std::env::var_os("SNAP_NAME").is_none()
+        {
+            service::remove_system_tunnel()
+        } else {
+            service::run()
+        };
+        match result {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("k1vpnd: {error}");
