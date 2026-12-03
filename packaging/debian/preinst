@@ -1,0 +1,19 @@
+#!/bin/sh
+set -eu
+
+case "$1" in
+  install|upgrade)
+    for snap in /snap/k1vpn/current /var/lib/snapd/snap/k1vpn/current /var/lib/snapd/snaps/k1vpn_*.snap; do
+      if [ -e "$snap" ] || [ -L "$snap" ]; then
+        echo 'Remove the K1VPN Snap before installing the Debian package.' >&2
+        exit 1
+      fi
+    done
+    if [ "$1" = install ] && [ -z "${2:-}" ] && {
+      [ -e /var/lib/k1vpn/recovery.json ] || [ -L /var/lib/k1vpn/recovery.json ];
+    }; then
+      echo 'Disconnect and remove the previous K1VPN system installation before continuing.' >&2
+      exit 1
+    fi
+    ;;
+esac

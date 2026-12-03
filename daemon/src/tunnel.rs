@@ -24,17 +24,47 @@ const VERIFY_WINDOW: Duration = Duration::from_millis(2500);
 const VERIFY_POLL: Duration = Duration::from_millis(250);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 const RESOLUTION_TIMEOUT: Duration = Duration::from_secs(10);
-// Below the main-table rule (32766), but after the kernel's local rule (0).
-const RULE_PRIORITY: &str = "11000";
-const RULE_PROTOCOL: &str = "42";
-/// How `ip -N rule show` prints rules added with `protocol 42`.
-const RULE_MARKER: &str = " proto 42";
-/// WireGuard marks its own encrypted packets with this fwmark; everything
-/// else is routed through this table, whose only route is the tunnel.
-const FWMARK: &str = "51820";
-const ROUTE_TABLE: &str = "51820";
-/// Anti-spoofing and connection-mark rules for the full tunnel.
-const TUNNEL_TABLE: &str = "k1vpn_tun";
+// Keep each package's kernel objects independently removable.
+#[derive(Clone, Copy)]
+struct Network {
+    interface: &'static str,
+    rule_priority: &'static str,
+    rule_protocol: &'static str,
+    rule_marker: &'static str,
+    fwmark: &'static str,
+    route_table: &'static str,
+    tunnel_table: &'static str,
+    kill_switch_table: &'static str,
+}
+
+const SNAP_NETWORK: Network = Network {
+    interface: "k1vpn0",
+    rule_priority: "11000",
+    rule_protocol: "42",
+    rule_marker: " proto 42",
+    fwmark: "51820",
+    route_table: "51820",
+    tunnel_table: "k1vpn_tun",
+    kill_switch_table: "k1vpn_ks",
+};
+const SYSTEM_NETWORK: Network = Network {
+    interface: "k1vpnd0",
+    rule_priority: "11001",
+    rule_protocol: "43",
+    rule_marker: " proto 43",
+    fwmark: "51821",
+    route_table: "51821",
+    tunnel_table: "k1vpn_deb_tun",
+    kill_switch_table: "k1vpn_deb_ks",
+};
+
+fn network() -> Network {
+    match paths::get().layout {
+        paths::Layout::Snap => SNAP_NETWORK,
+        paths::Layout::System => SYSTEM_NETWORK,
+    }
+}
+
 const SRC_VALID_MARK: &str = "/proc/sys/net/ipv4/conf/all/src_valid_mark";
 
 pub struct TunnelError(&'static str, &'static str);
@@ -128,8 +158,23 @@ impl TunnelManager {
 
     pub fn execute(&mut self, mutation: Mutation) -> Result<Value, TunnelError> {
         match mutation {
-            Mutation::Connect { params, .. } => self.connect(*params),
-            Mutation::Disconnect { .. } | Mutation::Recover { .. } => self.disconnect(),
+            Mutation::Connect { params, .. } => {
+                if paths::get().system_conflicts_with_snap() {
+                    return Err(TunnelError(
+                        "package_conflict",
+                        "Remove the K1VPN Snap before connecting with the Debian package.",
+                    ));
+                }
+                self.connect(*params)
+            }
+            Mutation::Disconnect { .. } | Mutation::Recover { .. } => {
+                if paths::get().layout == paths::Layout::System
+                    && !self.journal.required().map_err(internal)?
+                {
+                    return Ok(json!({ "state": "disconnected" }));
+                }
+                self.disconnect()
+            }
         }
     }
 
@@ -156,14 +201,26 @@ impl TunnelManager {
     /// never leaves the tunnel. Every other stop cleans owned networking. An
     /// idle service must touch no rules.
     pub fn shutdown(&mut self) -> Result<(), TunnelError> {
-        if self.connected_server.is_some() && paths::get().refresh_pending() {
+        let paths = paths::get();
+        if (self.connected_server.is_some()
+            || (paths.layout == paths::Layout::System
+                && self.journal.required().map_err(internal)?))
+            && paths.refresh_pending()
+        {
             eprintln!("k1vpnd: refresh in progress; leaving the VPN tunnel to the new revision");
             return Ok(());
         }
         if self.connected_server.is_some()
-            || interface_present()
+            || (paths::get().layout == paths::Layout::Snap && interface_present())
             || self.journal.required().map_err(internal)?
         {
+            self.disconnect()?;
+        }
+        Ok(())
+    }
+
+    pub fn remove_system_tunnel(&mut self) -> Result<(), TunnelError> {
+        if self.journal.required().map_err(internal)? {
             self.disconnect()?;
         }
         Ok(())
@@ -257,7 +314,7 @@ impl TunnelManager {
 }
 
 fn interface_present() -> bool {
-    probe(IP, &["link", "show", "dev", killswitch::INTERFACE])
+    probe(IP, &["link", "show", "dev", network().interface])
 }
 
 fn tunnel_intact(kill_switch: bool) -> bool {
@@ -266,13 +323,14 @@ fn tunnel_intact(kill_switch: bool) -> bool {
             // Ours (protocol 42) or NetworkManager's: either routes all
             // unmarked traffic through the tunnel's table.
             rules.lines().any(|line| {
-                line.contains("fwmark") && line.contains(&format!("lookup {ROUTE_TABLE}"))
+                line.contains("fwmark")
+                    && line.contains(&format!("lookup {}", network().route_table))
             })
         })
     });
     interface_present()
         && routed
-        && (!kill_switch || probe(NFT, &["list", "table", "inet", killswitch::TABLE]))
+        && (!kill_switch || probe(NFT, &["list", "table", "inet", network().kill_switch_table]))
 }
 
 /// Brings up the full tunnel. Where NetworkManager is available it owns the
@@ -282,9 +340,9 @@ fn tunnel_intact(kill_switch: bool) -> bool {
 fn tunnel_up(config: &TunnelConfig, endpoint: IpAddr) -> Result<(), TunnelError> {
     let mtu = tunnel_mtu(endpoint);
     let address: IpAddr = config.address.parse().map_err(|_| internal_failure())?;
-    let fwmark: u32 = FWMARK.parse().map_err(|_| internal_failure())?;
+    let fwmark: u32 = network().fwmark.parse().map_err(|_| internal_failure())?;
     let managed = network_manager::Tunnel {
-        interface: killswitch::INTERFACE,
+        interface: network().interface,
         private_key: Zeroizing::new(config.private_key.clone()),
         peer_public_key: config.peer_public_key.clone(),
         endpoint: endpoint_text(endpoint, config.endpoint_port),
@@ -309,7 +367,7 @@ fn tunnel_up(config: &TunnelConfig, endpoint: IpAddr) -> Result<(), TunnelError>
     run_with_input(
         NFT,
         &["-f", "-"],
-        tunnel_ruleset(config.address_family, &config.address).as_bytes(),
+        tunnel_ruleset(network(), config.address_family, &config.address).as_bytes(),
     )
 }
 
@@ -326,10 +384,10 @@ fn endpoint_text(endpoint: IpAddr, port: u16) -> String {
 /// NetworkManager (if present but not ours to use) is told to leave the
 /// interface alone before it has an address.
 fn create_tunnel(config: &TunnelConfig, endpoint: IpAddr, mtu: u32) -> Result<(), TunnelError> {
-    let interface = killswitch::INTERFACE;
+    let interface = network().interface;
     run(IP, &["link", "add", "dev", interface, "type", "wireguard"])?;
     network_manager::unmanage(interface);
-    let settings = wireguard_settings(config, endpoint);
+    let settings = wireguard_settings(network(), config, endpoint);
     run_with_input(
         WG,
         &["setconf", interface, "/dev/stdin"],
@@ -368,11 +426,11 @@ fn create_tunnel(config: &TunnelConfig, endpoint: IpAddr, mtu: u32) -> Result<()
             "add",
             "not",
             "fwmark",
-            FWMARK,
+            network().fwmark,
             "table",
-            ROUTE_TABLE,
+            network().route_table,
             "protocol",
-            RULE_PROTOCOL,
+            network().rule_protocol,
         ],
     )?;
     run(
@@ -386,7 +444,7 @@ fn create_tunnel(config: &TunnelConfig, endpoint: IpAddr, mtu: u32) -> Result<()
             "suppress_prefixlength",
             "0",
             "protocol",
-            RULE_PROTOCOL,
+            network().rule_protocol,
         ],
     )?;
     run(
@@ -399,19 +457,24 @@ fn create_tunnel(config: &TunnelConfig, endpoint: IpAddr, mtu: u32) -> Result<()
             "dev",
             interface,
             "table",
-            ROUTE_TABLE,
+            network().route_table,
         ],
     )
 }
 
 /// WireGuard's own settings; addresses, DNS and routes are applied above.
-fn wireguard_settings(config: &TunnelConfig, endpoint: IpAddr) -> Zeroizing<String> {
+fn wireguard_settings(
+    network: Network,
+    config: &TunnelConfig,
+    endpoint: IpAddr,
+) -> Zeroizing<String> {
+    let fwmark = network.fwmark;
     let endpoint = endpoint_text(endpoint, config.endpoint_port);
     let mut text = Zeroizing::new(String::with_capacity(512));
     text.push_str("[Interface]\nPrivateKey = ");
     text.push_str(&config.private_key);
     text.push_str(&format!(
-        "\nFwMark = {FWMARK}\n\n[Peer]\nPublicKey = {}\nEndpoint = {endpoint}\nAllowedIPs = {}\n",
+        "\nFwMark = {fwmark}\n\n[Peer]\nPublicKey = {}\nEndpoint = {endpoint}\nAllowedIPs = {}\n",
         config.peer_public_key,
         config.allowed_ips.join(", ")
     ));
@@ -424,15 +487,20 @@ fn wireguard_settings(config: &TunnelConfig, endpoint: IpAddr) -> Zeroizing<Stri
 /// The same rules wg-quick installs for a full tunnel: drop packets for the
 /// tunnel address that arrive on another interface, and carry the fwmark on
 /// the connection so replies to tunnel packets are routed correctly.
-fn tunnel_ruleset(family: u8, address: &str) -> String {
+fn tunnel_ruleset(network: Network, family: u8, address: &str) -> String {
     let (table_family, selector) = if family == 4 {
         ("ip", "ip")
     } else {
         ("ip6", "ip6")
     };
-    let interface = killswitch::INTERFACE;
+    let Network {
+        interface,
+        tunnel_table,
+        fwmark,
+        ..
+    } = network;
     format!(
-        "table {table_family} {TUNNEL_TABLE} {{\n    chain preraw {{\n        type filter hook prerouting priority -300;\n        iifname != \"{interface}\" {selector} daddr {address} fib saddr type != local drop\n    }}\n    chain premangle {{\n        type filter hook prerouting priority -150;\n        meta l4proto udp meta mark set ct mark\n    }}\n    chain postmangle {{\n        type filter hook postrouting priority -150;\n        meta l4proto udp mark {FWMARK} ct mark set mark\n    }}\n}}\n"
+        "table {table_family} {tunnel_table} {{\n    chain preraw {{\n        type filter hook prerouting priority -300;\n        iifname != \"{interface}\" {selector} daddr {address} fib saddr type != local drop\n    }}\n    chain premangle {{\n        type filter hook prerouting priority -150;\n        meta l4proto udp meta mark set ct mark\n    }}\n    chain postmangle {{\n        type filter hook postrouting priority -150;\n        meta l4proto udp mark {fwmark} ct mark set mark\n    }}\n}}\n"
     )
 }
 
@@ -469,11 +537,11 @@ fn word_after<'a>(text: &'a str, key: &str) -> Option<&'a str> {
 fn tunnel_down() -> Result<(), TunnelError> {
     // Through NetworkManager first, so the desktop records a user disconnect;
     // anything left over is removed directly below.
-    network_manager::deactivate(killswitch::INTERFACE);
+    network_manager::deactivate(network().interface);
     let rules = ["-4", "-6"].map(remove_tunnel_rules);
-    let tables = ["ip", "ip6"].map(|family| remove_nft_table(family, TUNNEL_TABLE));
+    let tables = ["ip", "ip6"].map(|family| remove_nft_table(family, network().tunnel_table));
     let link = if interface_present() {
-        run(IP, &["link", "delete", "dev", killswitch::INTERFACE])
+        run(IP, &["link", "delete", "dev", network().interface])
     } else {
         Ok(())
     };
@@ -489,12 +557,12 @@ fn tunnel_down() -> Result<(), TunnelError> {
 
 fn remove_tunnel_rules(selector: &str) -> Result<(), TunnelError> {
     for rule in [
-        &["table", ROUTE_TABLE][..],
+        &["table", network().route_table][..],
         &["table", "main", "suppress_prefixlength", "0"],
     ] {
         let mut arguments = vec![selector, "rule", "del"];
         arguments.extend_from_slice(rule);
-        arguments.extend_from_slice(&["protocol", RULE_PROTOCOL]);
+        arguments.extend_from_slice(&["protocol", network().rule_protocol]);
         // Bounded: each pass removes one copy of the rule.
         for _ in 0..8 {
             if !probe(IP, &arguments) {
@@ -503,8 +571,8 @@ fn remove_tunnel_rules(selector: &str) -> Result<(), TunnelError> {
         }
     }
     let present = rules(selector)?.lines().any(|line| {
-        line.contains(RULE_MARKER)
-            && (line.contains(&format!("lookup {ROUTE_TABLE}"))
+        line.contains(network().rule_marker)
+            && (line.contains(&format!("lookup {}", network().route_table))
                 || line.contains("suppress_prefixlength 0"))
     });
     if present {
@@ -582,10 +650,10 @@ fn set_family_block(config: &TunnelConfig, add: bool) -> Result<(), TunnelError>
 }
 
 fn add_family_block(family: u8) -> Result<(), TunnelError> {
-    run(IP, &family_block_arguments(family))
+    run(IP, &family_block_arguments(network(), family))
 }
 
-fn family_block_arguments(family: u8) -> [&'static str; 12] {
+fn family_block_arguments(network: Network, family: u8) -> [&'static str; 12] {
     // The assigned tunnel family and the endpoint's transport family may
     // differ. WireGuard's marked encrypted packets must still reach the
     // physical default route in the otherwise blocked family.
@@ -594,12 +662,12 @@ fn family_block_arguments(family: u8) -> [&'static str; 12] {
         "rule",
         "add",
         "priority",
-        RULE_PRIORITY,
+        network.rule_priority,
         "protocol",
-        RULE_PROTOCOL,
+        network.rule_protocol,
         "not",
         "fwmark",
-        FWMARK,
+        network.fwmark,
         "type",
         "prohibit",
     ]
@@ -614,9 +682,9 @@ fn remove_family_block(family: u8) -> Result<(), TunnelError> {
             "rule",
             "del",
             "priority",
-            RULE_PRIORITY,
+            network().rule_priority,
             "protocol",
-            RULE_PROTOCOL,
+            network().rule_protocol,
             "type",
             "prohibit",
         ],
@@ -659,10 +727,12 @@ fn rules(selector: &str) -> Result<String, TunnelError> {
 }
 
 fn rule_present(selector: &str) -> Result<bool, TunnelError> {
-    let marker = format!("{RULE_PRIORITY}:");
+    let marker = format!("{}:", network().rule_priority);
     Ok(rules(selector)?.lines().any(|line| {
         let line = line.trim_start();
-        line.starts_with(&marker) && line.contains("prohibit") && line.contains(RULE_MARKER)
+        line.starts_with(&marker)
+            && line.contains("prohibit")
+            && line.contains(network().rule_marker)
     }))
 }
 
@@ -671,12 +741,18 @@ fn apply_kill_switch(
     port: u16,
     allow_local_network: bool,
 ) -> Result<(), TunnelError> {
-    let ruleset = killswitch::ruleset(endpoint, port, allow_local_network);
+    let ruleset = killswitch::ruleset(
+        network().kill_switch_table,
+        network().interface,
+        endpoint,
+        port,
+        allow_local_network,
+    );
     run_with_input(NFT, &["-f", "-"], ruleset.as_bytes())
 }
 
 fn remove_kill_switch() -> Result<(), TunnelError> {
-    remove_nft_table("inet", killswitch::TABLE)
+    remove_nft_table("inet", network().kill_switch_table)
 }
 
 fn remove_nft_table(family: &str, table: &str) -> Result<(), TunnelError> {
@@ -723,8 +799,8 @@ fn command_output(program: &str, arguments: &[&str]) -> io::Result<Vec<u8>> {
 
 /// Latest handshake (Unix seconds), received bytes and sent bytes.
 fn wireguard_counters() -> io::Result<(Option<u64>, Option<u64>, Option<u64>)> {
-    let handshake_output = command_output(WG, &["show", "k1vpn0", "latest-handshakes"])?;
-    let transfer_output = command_output(WG, &["show", "k1vpn0", "transfer"])?;
+    let handshake_output = command_output(WG, &["show", network().interface, "latest-handshakes"])?;
+    let transfer_output = command_output(WG, &["show", network().interface, "transfer"])?;
     let handshake_epoch = String::from_utf8_lossy(&handshake_output)
         .split_whitespace()
         .nth(1)
@@ -916,6 +992,41 @@ fn run_command(
 mod tests {
     use super::*;
 
+    #[test]
+    fn system_rules_use_separate_kernel_objects() {
+        let Network {
+            interface,
+            rule_priority,
+            rule_protocol,
+            fwmark,
+            route_table,
+            tunnel_table,
+            kill_switch_table,
+            ..
+        } = SYSTEM_NETWORK;
+        assert_ne!(interface, SNAP_NETWORK.interface);
+        assert_ne!(rule_priority, SNAP_NETWORK.rule_priority);
+        assert_ne!(rule_protocol, SNAP_NETWORK.rule_protocol);
+        assert_ne!(fwmark, SNAP_NETWORK.fwmark);
+        assert_ne!(route_table, SNAP_NETWORK.route_table);
+        assert_ne!(tunnel_table, SNAP_NETWORK.tunnel_table);
+        assert_ne!(kill_switch_table, SNAP_NETWORK.kill_switch_table);
+
+        let rules = tunnel_ruleset(SYSTEM_NETWORK, 4, "10.8.0.2");
+        assert!(rules.contains("table ip k1vpn_deb_tun"));
+        assert!(rules.contains("iifname != \"k1vpnd0\""));
+        assert!(rules.contains("mark 51821"));
+        let rules = killswitch::ruleset(
+            kill_switch_table,
+            interface,
+            "203.0.113.1".parse().unwrap(),
+            51820,
+            false,
+        );
+        assert!(rules.contains("table inet k1vpn_deb_ks"));
+        assert!(rules.contains("oifname \"k1vpnd0\" accept"));
+    }
+
     fn config(family: u8) -> TunnelConfig {
         let key = |byte: u8| {
             base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [byte; 32])
@@ -938,7 +1049,7 @@ mod tests {
     #[test]
     fn wireguard_receives_only_its_own_settings_with_the_tunnel_fwmark() {
         let config = config(4);
-        let text = wireguard_settings(&config, "203.0.113.9".parse().unwrap());
+        let text = wireguard_settings(SNAP_NETWORK, &config, "203.0.113.9".parse().unwrap());
         assert!(text.contains(&format!("PrivateKey = {}\n", config.private_key)));
         assert!(text.contains("FwMark = 51820\n"));
         assert!(text.contains("Endpoint = 203.0.113.9:51820\n"));
@@ -946,19 +1057,19 @@ mod tests {
         assert!(text.contains("PersistentKeepalive = 25\n"));
         // wg setconf rejects wg-quick-only keys.
         assert!(!text.contains("Address") && !text.contains("DNS"));
-        let ipv6 = wireguard_settings(&config, "2001:db8::1".parse().unwrap());
+        let ipv6 = wireguard_settings(SNAP_NETWORK, &config, "2001:db8::1".parse().unwrap());
         assert!(ipv6.contains("Endpoint = [2001:db8::1]:51820\n"));
     }
 
     #[test]
     fn tunnel_ruleset_matches_the_address_family() {
-        let ipv4 = tunnel_ruleset(4, "10.8.0.2");
+        let ipv4 = tunnel_ruleset(SNAP_NETWORK, 4, "10.8.0.2");
         assert!(ipv4.starts_with("table ip k1vpn_tun {"));
         assert!(
             ipv4.contains("iifname != \"k1vpn0\" ip daddr 10.8.0.2 fib saddr type != local drop")
         );
         assert!(ipv4.contains("mark 51820 ct mark set mark"));
-        let ipv6 = tunnel_ruleset(6, "fd00::2");
+        let ipv6 = tunnel_ruleset(SNAP_NETWORK, 6, "fd00::2");
         assert!(ipv6.starts_with("table ip6 k1vpn_tun {"));
         assert!(ipv6.contains("ip6 daddr fd00::2"));
     }
@@ -975,11 +1086,11 @@ mod tests {
     #[test]
     fn unsupported_family_blocks_exempt_only_wireguard_marked_transport() {
         for family in [4, 6] {
-            let args = family_block_arguments(family);
+            let args = family_block_arguments(SNAP_NETWORK, family);
             assert_eq!(args[0], if family == 4 { "-4" } else { "-6" });
             assert!(
                 args.windows(3)
-                    .any(|part| part == ["not", "fwmark", FWMARK])
+                    .any(|part| part == ["not", "fwmark", SNAP_NETWORK.fwmark])
             );
             assert!(args.windows(2).any(|part| part == ["type", "prohibit"]));
         }

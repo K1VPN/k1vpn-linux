@@ -1,0 +1,19 @@
+#!/bin/sh
+set -eu
+
+case "$1" in
+  remove|deconfigure)
+    if [ -d /run/systemd/system ]; then
+      rm -f -- /run/k1vpn/refresh-pending /run/k1vpn/refresh-pending.tmp
+      if ! systemctl stop k1vpnd.service && systemctl is-active --quiet k1vpnd.service; then
+        echo 'Could not stop the K1VPN service. Removal has been paused.' >&2
+        exit 1
+      fi
+    fi
+    if [ -e /var/lib/k1vpn/recovery.json ] || [ -L /var/lib/k1vpn/recovery.json ]; then
+      # Keep the package and recovery record if cleanup cannot finish.
+      /usr/lib/k1vpn/k1vpnd --remove-system-tunnel
+    fi
+    rm -f -- /run/k1vpn/k1vpn0.conf
+    ;;
+esac
