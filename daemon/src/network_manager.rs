@@ -13,6 +13,7 @@
 //! interface as an external connection, which would bring the false failure
 //! notice back.
 
+use crate::paths::Layout;
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::mpsc;
@@ -82,7 +83,7 @@ fn error_name(error: &zbus::Error) -> Option<&str> {
 }
 
 /// No NetworkManager on the bus, or the Snap plug is not connected.
-fn unavailable(error: &zbus::Error) -> bool {
+fn unavailable(layout: Layout, error: &zbus::Error) -> bool {
     matches!(
         error_name(error),
         Some(
@@ -90,7 +91,15 @@ fn unavailable(error: &zbus::Error) -> bool {
                 | "org.freedesktop.DBus.Error.NameHasNoOwner"
                 | "org.freedesktop.DBus.Error.AccessDenied"
         )
-    )
+    ) || (layout == Layout::System
+        && matches!(
+            error,
+            zbus::Error::FDO(error)
+                if matches!(
+                    error.as_ref(),
+                    zbus::fdo::Error::ServiceUnknown(_) | zbus::fdo::Error::NameHasNoOwner(_)
+                )
+        ))
 }
 
 fn manager(connection: &Connection) -> zbus::Result<Proxy<'static>> {
@@ -202,7 +211,7 @@ fn wait_for_state(active: &Proxy, wanted: u32, timeout: Duration) -> zbus::Resul
 
 /// Creates and activates the volatile connection, returning once
 /// NetworkManager reports it activated.
-pub fn activate(tunnel: Tunnel) -> Result<(), ActivationError> {
+pub fn activate(layout: Layout, tunnel: Tunnel) -> Result<(), ActivationError> {
     let outcome = bounded(ACTIVATION_TIMEOUT + CALL_TIMEOUT, move || {
         let connection = block_on(Connection::system())?;
         let manager = manager(&connection)?;
@@ -226,7 +235,7 @@ pub fn activate(tunnel: Tunnel) -> Result<(), ActivationError> {
             eprintln!("k1vpnd: NetworkManager did not activate the tunnel");
             Err(ActivationError::Failed)
         }
-        Some(Err(error)) if unavailable(&error) => Err(ActivationError::Unavailable),
+        Some(Err(error)) if unavailable(layout, &error) => Err(ActivationError::Unavailable),
         Some(Err(error)) => {
             eprintln!("k1vpnd: NetworkManager rejected the tunnel: {error}");
             Err(ActivationError::Failed)
@@ -261,7 +270,7 @@ fn active_connection(
 /// the desktop records a user disconnect. Returns whether NetworkManager no
 /// longer holds the tunnel; interfaces it does not manage are left to the
 /// caller's own cleanup.
-pub fn deactivate(interface: &'static str) -> bool {
+pub fn deactivate(layout: Layout, interface: &'static str) -> bool {
     let outcome = bounded(TEARDOWN_TIMEOUT + CALL_TIMEOUT, move || {
         let connection = block_on(Connection::system())?;
         let Some(active) = active_connection(&connection, interface)? else {
@@ -284,7 +293,7 @@ pub fn deactivate(interface: &'static str) -> bool {
     });
     match outcome {
         Some(Ok(done)) => done,
-        Some(Err(error)) if unavailable(&error) => true,
+        Some(Err(error)) if unavailable(layout, &error) => true,
         Some(Err(error)) => {
             eprintln!("k1vpnd: NetworkManager did not release the tunnel: {error}");
             false
@@ -298,7 +307,7 @@ pub fn deactivate(interface: &'static str) -> bool {
 
 /// Keeps NetworkManager from adopting an interface the service created
 /// itself. Best effort and bounded.
-pub fn unmanage(interface: &'static str) {
+pub fn unmanage(layout: Layout, interface: &'static str) {
     let outcome = bounded(CALL_TIMEOUT, move || {
         let connection = block_on(Connection::system())?;
         let manager = manager(&connection)?;
@@ -329,7 +338,7 @@ pub fn unmanage(interface: &'static str) {
     });
     match outcome {
         Some(Ok(())) => {}
-        Some(Err(error)) if unavailable(&error) => {}
+        Some(Err(error)) if unavailable(layout, &error) => {}
         Some(Err(error)) => eprintln!("k1vpnd: NetworkManager kept managing {interface}: {error}"),
         None => eprintln!("k1vpnd: NetworkManager did not answer in time"),
     }
@@ -338,6 +347,15 @@ pub fn unmanage(interface: &'static str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn system_dbus_fallback_requires_an_absent_network_manager() {
+        let absent = zbus::Error::FDO(Box::new(zbus::fdo::Error::ServiceUnknown(String::new())));
+        let denied = zbus::Error::FDO(Box::new(zbus::fdo::Error::AccessDenied(String::new())));
+        assert!(unavailable(Layout::System, &absent));
+        assert!(!unavailable(Layout::Snap, &absent));
+        assert!(!unavailable(Layout::System, &denied));
+    }
 
     fn tunnel(address: &str, allowed: Vec<String>, dns: Vec<String>) -> Tunnel {
         Tunnel {
@@ -396,7 +414,7 @@ mod tests {
         struct Cleanup;
         impl Drop for Cleanup {
             fn drop(&mut self) {
-                deactivate("k1vpntest0");
+                deactivate(Layout::System, "k1vpntest0");
             }
         }
         let _cleanup = Cleanup;
@@ -429,7 +447,7 @@ mod tests {
         .unwrap();
         let active = block_on(Proxy::new(&connection, SERVICE, active, ACTIVE_INTERFACE)).unwrap();
         assert!(wait_for_state(&active, ACTIVATED, ACTIVATION_TIMEOUT).unwrap());
-        assert!(deactivate("k1vpntest0"));
+        assert!(deactivate(Layout::System, "k1vpntest0"));
         assert!(nix::net::if_::if_nametoindex("k1vpntest0").is_err());
     }
 }

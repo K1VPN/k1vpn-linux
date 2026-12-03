@@ -353,7 +353,7 @@ fn tunnel_up(config: &TunnelConfig, endpoint: IpAddr) -> Result<(), TunnelError>
         address,
         dns: config.dns.clone(),
     };
-    match network_manager::activate(managed) {
+    match network_manager::activate(paths::get().layout, managed) {
         Ok(()) => {}
         Err(network_manager::ActivationError::Failed) => return Err(internal_failure()),
         Err(network_manager::ActivationError::Unavailable) => {
@@ -386,7 +386,7 @@ fn endpoint_text(endpoint: IpAddr, port: u16) -> String {
 fn create_tunnel(config: &TunnelConfig, endpoint: IpAddr, mtu: u32) -> Result<(), TunnelError> {
     let interface = network().interface;
     run(IP, &["link", "add", "dev", interface, "type", "wireguard"])?;
-    network_manager::unmanage(interface);
+    network_manager::unmanage(paths::get().layout, interface);
     let settings = wireguard_settings(network(), config, endpoint);
     run_with_input(
         WG,
@@ -537,7 +537,7 @@ fn word_after<'a>(text: &'a str, key: &str) -> Option<&'a str> {
 fn tunnel_down() -> Result<(), TunnelError> {
     // Through NetworkManager first, so the desktop records a user disconnect;
     // anything left over is removed directly below.
-    network_manager::deactivate(network().interface);
+    network_manager::deactivate(paths::get().layout, network().interface);
     let rules = ["-4", "-6"].map(remove_tunnel_rules);
     let tables = ["ip", "ip6"].map(|family| remove_nft_table(family, network().tunnel_table));
     let link = if interface_present() {
