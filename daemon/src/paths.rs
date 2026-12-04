@@ -38,6 +38,30 @@ pub struct Paths {
 }
 
 impl Paths {
+    pub fn system_conflicts_with_snap(&self) -> bool {
+        self.conflicts_with_snap_at(
+            &[
+                Path::new("/snap/k1vpn/current"),
+                Path::new("/var/lib/snapd/snap/k1vpn/current"),
+            ],
+            Path::new("/var/lib/snapd/snaps"),
+        )
+    }
+
+    fn conflicts_with_snap_at(&self, snap_mounts: &[&Path], archives: &Path) -> bool {
+        self.layout == Layout::System
+            && (snap_mounts
+                .iter()
+                .any(|path| fs::symlink_metadata(path).is_ok())
+                || fs::read_dir(archives).is_ok_and(|entries| {
+                    entries.filter_map(Result::ok).any(|entry| {
+                        entry.file_name().to_str().is_some_and(|name| {
+                            name.starts_with("k1vpn_") && name.ends_with(".snap")
+                        })
+                    })
+                }))
+    }
+
     fn system() -> Self {
         Self {
             layout: Layout::System,
@@ -99,6 +123,7 @@ impl Paths {
 
     pub fn tool(&self, relative: &str) -> PathBuf {
         match self.layout {
+            Layout::System if relative == "usr/bin/ip" => self.tools_root.join("usr/sbin/ip"),
             Layout::System => self.tools_root.join(relative),
             Layout::Snap => self.tools_root.join("libexec/k1vpn-tools").join(
                 Path::new(relative)
@@ -295,8 +320,26 @@ mod tests {
         assert_eq!(paths.socket(), Path::new("/run/k1vpn/k1vpnd.sock"));
         assert_eq!(paths.journal(), Path::new("/var/lib/k1vpn/recovery.json"));
         assert_eq!(paths.tool("usr/bin/wg"), Path::new("/usr/bin/wg"));
+        assert_eq!(paths.tool("usr/bin/ip"), Path::new("/usr/sbin/ip"));
         assert_eq!(paths.child_path(), SYSTEM_PATH);
         assert!(paths.child_library_path().is_none());
+    }
+
+    #[test]
+    fn only_system_layout_treats_an_existing_snap_mount_as_a_conflict() {
+        let paths = scratch_paths("package-conflict");
+        let current = paths.runtime_dir.join("current");
+        assert!(!paths.conflicts_with_snap_at(&[&current], &paths.runtime_dir));
+        std::os::unix::fs::symlink("42", &current).unwrap();
+        assert!(paths.conflicts_with_snap_at(&[&current], &paths.runtime_dir));
+        fs::remove_file(&current).unwrap();
+        fs::write(paths.runtime_dir.join("k1vpn_42.snap"), []).unwrap();
+        assert!(paths.conflicts_with_snap_at(&[&current], &paths.runtime_dir));
+        assert!(
+            !Paths::snap(PathBuf::from("/snap/k1vpn/42"))
+                .conflicts_with_snap_at(&[&current], &paths.runtime_dir)
+        );
+        fs::remove_dir_all(paths.runtime_dir.parent().unwrap()).unwrap();
     }
 
     #[test]

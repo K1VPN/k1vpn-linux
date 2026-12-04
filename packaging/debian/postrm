@@ -1,0 +1,20 @@
+#!/bin/sh
+set -eu
+
+case "$1" in
+  remove|purge)
+    if [ -d /run/systemd/system ]; then
+      systemctl daemon-reload
+    fi
+    ;;
+esac
+
+if [ "$1" = purge ]; then
+  deb-systemd-helper purge k1vpnd.service >/dev/null
+  deb-systemd-helper unmask k1vpnd.service >/dev/null
+  if [ -e /var/lib/k1vpn/recovery.json ] || [ -L /var/lib/k1vpn/recovery.json ]; then
+    echo 'K1VPN still has pending network recovery. Preserve its recovery state.' >&2
+    exit 1
+  fi
+  rm -rf -- /var/lib/k1vpn
+fi

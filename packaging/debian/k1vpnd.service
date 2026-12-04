@@ -1,0 +1,18 @@
+[Unit]
+Description=K1VPN network service
+After=dbus.service polkit.service systemd-resolved.service NetworkManager.service
+
+[Service]
+Type=exec
+ExecStart=/usr/lib/k1vpn/k1vpnd
+RuntimeDirectory=k1vpn
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=restart
+StateDirectory=k1vpn
+StateDirectoryMode=0700
+UMask=0077
+Restart=on-failure
+TimeoutStopSec=120
+
+[Install]
+WantedBy=multi-user.target

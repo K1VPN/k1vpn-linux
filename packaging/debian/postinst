@@ -1,0 +1,26 @@
+#!/bin/sh
+set -eu
+
+case "$1" in
+  configure|abort-upgrade|abort-remove)
+    deb-systemd-helper unmask k1vpnd.service >/dev/null
+    if deb-systemd-helper --quiet was-enabled k1vpnd.service; then
+      deb-systemd-helper enable k1vpnd.service >/dev/null
+    else
+      deb-systemd-helper update-state k1vpnd.service >/dev/null
+    fi
+
+    if [ -d /run/systemd/system ]; then
+      systemctl daemon-reload
+      if [ "$1" = configure ] && systemctl is-active --quiet k1vpnd.service; then
+        marker=/run/k1vpn/refresh-pending
+        trap 'rm -f -- "$marker" "$marker.tmp"' EXIT
+        install -m 0600 /dev/null "$marker.tmp"
+        mv -f -- "$marker.tmp" "$marker"
+        deb-systemd-invoke restart k1vpnd.service
+      else
+        deb-systemd-invoke start k1vpnd.service
+      fi
+    fi
+    ;;
+esac

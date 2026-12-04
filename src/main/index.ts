@@ -92,7 +92,9 @@ function registerIpcHandlers(health: HealthMonitor, settings: SettingsStore, aut
   }
 
   handle('app:quit', () => desktop.quit())
-  handle('app:copyNetworkPermissionCommand', () => { clipboard.writeText(SNAP_PERMISSION_COMMAND) })
+  handle('app:copyNetworkPermissionCommand', () => {
+    if (process.env.SNAP_NAME === 'k1vpn') clipboard.writeText(SNAP_PERMISSION_COMMAND)
+  })
   handle('app:setLanguage', (_event, language: unknown) => { desktop.setLanguage(parseLanguage(language)) })
   handle('updates:get', () => ({ status: 'disabled', current: app.getVersion() }))
   handle('updates:check', () => ({ status: 'disabled', current: app.getVersion() }))

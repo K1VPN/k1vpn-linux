@@ -37,9 +37,11 @@ Inter's license: `src/renderer/src/assets/fonts/Inter-LICENSE.txt`.
 | nftables | nftables | GPL-2.0-only |
 | WireGuard tools | wireguard-tools | GPL-2.0-only |
 
-These utilities and their copyright files are staged from Ubuntu 26.04. The
-complete package notices are included under `usr/share/doc` in the Snap.
-WireGuard's kernel implementation is supplied by the host.
+In the Snap, these utilities and their copyright files are staged from Ubuntu
+26.04. The complete package notices are included under `usr/share/doc` in the
+Snap. The Debian package does not include these utilities. It declares them as
+dependencies, and `apt` installs them from the distribution with their own
+copyright files. WireGuard's kernel implementation is supplied by the host.
 
 These tables summarize direct components. Complete terms are in the individual
 packages and their license files.

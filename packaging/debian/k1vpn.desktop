@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=K1VPN
+Comment=Secure VPN client for K1VPN
+Exec=/usr/bin/k1vpn
+Icon=k1vpn
+Terminal=false
+Categories=Network;
+StartupWMClass=k1vpn
