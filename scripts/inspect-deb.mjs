@@ -13,6 +13,9 @@ function dpkg(...args) {
 
 assert.equal(dpkg('--field', archive, 'Package').trim(), 'k1vpn')
 assert.equal(dpkg('--field', archive, 'Architecture').trim(), 'amd64')
+for (const field of ['Pre-Depends', 'Depends', 'Recommends']) {
+  assert.doesNotMatch(dpkg('--field', archive, field), /\b(?:systemd-resolved|network-manager)\b/)
+}
 const listing = dpkg('--contents', archive)
 for (const path of [
   'usr/lib/k1vpn/k1vpnd',

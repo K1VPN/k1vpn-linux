@@ -31,7 +31,7 @@ async function normalizeModes(directory) {
 }
 
 const manifest = JSON.parse(await readFile('package.json', 'utf8'))
-const version = process.argv[2] ?? `${manifest.version}~rc.1-1`
+const version = process.argv[2] ?? manifest.version
 if (process.argv.length > 3 || !/^\d[\d.a-zA-Z+~]*(?:-[\d.a-zA-Z+~]+)?$/.test(version)) {
   throw new Error('Pass one valid Debian package version')
 }
