@@ -9,6 +9,7 @@
   <p>A WireGuard VPN app with full-tunnel routing, in-tunnel DNS and an optional kill switch.</p>
   <p>
     <a href="https://github.com/K1VPN/k1vpn-linux/actions/workflows/ci.yml"><img src="https://github.com/K1VPN/k1vpn-linux/actions/workflows/ci.yml/badge.svg?branch=main" alt="Build status"></a>
+    <a href="https://www.bestpractices.dev/projects/17443"><img src="https://www.bestpractices.dev/projects/17443/badge" alt="OpenSSF Best Practices"></a>
     <a href="LICENSE">GPL-3.0-only</a>
     · <a href="https://k1vpn.com/en/">K1VPN</a>
   </p>
@@ -66,9 +67,9 @@ sudo apt update
 sudo apt install k1vpn
 ```
 
-The installer also adds a few required system components, such as
-`systemd-resolved` and `wireguard-tools`, and starts the K1VPN background
-service. It does not ask for further permissions.
+The installer adds required tools such as `wireguard-tools` and starts the
+K1VPN background service. K1VPN uses the desktop's existing DNS integration
+through NetworkManager or systemd-resolved.
 
 ### Step 4: Open K1VPN
 
@@ -79,6 +80,11 @@ K1VPN controls the network connection through its background service, so it
 does not ask for an administrator password when you connect. This works in your
 normal desktop session. It does not work over SSH or from a locked session.
 
+> [!IMPORTANT]
+> We recommend not running two VPN clients at the same time. Using more than
+> one VPN can reduce the protection K1VPN provides against DNS leaks and weaken
+> the kill switch.
+
 ### Updates
 
 K1VPN updates arrive through the normal system update. Run this at any time, or
@@ -87,6 +93,9 @@ use your system's software updater:
 ```sh
 sudo apt update && sudo apt upgrade
 ```
+
+> [!NOTE]
+> We recommend quitting K1VPN before you update it.
 
 ### Check the signing key (optional)
 
@@ -109,11 +118,11 @@ way does not give you automatic updates.
 
 ```sh
 curl -fsSLO https://updates.k1vpn.com/linux/k1vpn-archive-keyring.asc
-curl -fsSLO https://updates.k1vpn.com/linux/pool/main/k/k1vpn/k1vpn_1.0.0_amd64.deb
-curl -fsSLO https://updates.k1vpn.com/linux/pool/main/k/k1vpn/k1vpn_1.0.0_amd64.deb.asc
+curl -fsSLO https://updates.k1vpn.com/linux/pool/main/k/k1vpn/k1vpn_1.0.2_amd64.deb
+curl -fsSLO https://updates.k1vpn.com/linux/pool/main/k/k1vpn/k1vpn_1.0.2_amd64.deb.asc
 gpg --import k1vpn-archive-keyring.asc
-gpg --verify k1vpn_1.0.0_amd64.deb.asc k1vpn_1.0.0_amd64.deb
-sudo apt install ./k1vpn_1.0.0_amd64.deb
+gpg --verify k1vpn_1.0.2_amd64.deb.asc k1vpn_1.0.2_amd64.deb
+sudo apt install ./k1vpn_1.0.2_amd64.deb
 ```
 
 `gpg --verify` must report a good signature from `K1VPN LLC (Release signing)`.
@@ -171,8 +180,10 @@ You can install K1VPN again afterwards.
 - **The installer says the K1VPN Snap must be removed.** The Snap and the
   `.deb` package cannot be installed together. Remove the Snap with
   `sudo snap remove --purge k1vpn` and install the `.deb` again.
-- **Websites do not open right after installing.** Restart the name resolver
-  with `sudo systemctl restart systemd-resolved`, then try again.
+- **K1VPN reports that VPN DNS is unavailable.** On a desktop with custom
+  DNS settings, check that NetworkManager manages `/etc/resolv.conf` or that
+  `systemd-resolved` is active and `resolvectl status` shows
+  `resolv.conf mode: stub`.
 - **K1VPN reports a service error.** Check the service with
   `systemctl status k1vpnd` and restart it with `sudo systemctl restart k1vpnd`.
 - **Something else is wrong.** [Open an issue](https://github.com/K1VPN/k1vpn-linux/issues)
@@ -235,7 +246,7 @@ Rust. The Snap build also needs Snapcraft and initialized LXD.
 nvm install && nvm use
 npm install --global npm@12.2.1
 npm ci
-npm run package:deb -- 1.0.0  # Debian package, written to release/
+npm run package:deb -- 1.0.2  # Debian package, written to release/
 npm run package:snap          # Snap package, written to the project folder
 ```
 
