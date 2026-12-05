@@ -239,6 +239,13 @@ impl TunnelManager {
                 "network recovery is required before connecting",
             ));
         }
+        let use_resolver_file = paths::get().layout == paths::Layout::System
+            && !(dns::uses_system_stub() && dns::check_available().is_ok());
+        if use_resolver_file
+            && !(dns::uses_network_manager_file() && network_manager::manages_resolver_file())
+        {
+            return Err(dns_unavailable());
+        }
         let endpoint = resolve_endpoint(&params.config)?;
         let mut record = RecoveryRecord {
             version: 1,
@@ -275,7 +282,7 @@ impl TunnelManager {
         record.phase = RecoveryPhase::FirewallApplied;
         self.journal.write(&record).map_err(internal)?;
 
-        if let Err(error) = tunnel_up(&params.config, endpoint) {
+        if let Err(error) = tunnel_up(&params.config, endpoint, use_resolver_file) {
             let cleanup_ok = tunnel_down().is_ok();
             let family_ok = set_family_block(&params.config, false).is_ok();
             let switch_ok = remove_kill_switch().is_ok();
@@ -337,7 +344,11 @@ fn tunnel_intact(kill_switch: bool) -> bool {
 /// connection, so the desktop shows it as a VPN; otherwise the service
 /// creates it itself. Either way the firewall table below is ours. On error
 /// the caller runs `tunnel_down`.
-fn tunnel_up(config: &TunnelConfig, endpoint: IpAddr) -> Result<(), TunnelError> {
+fn tunnel_up(
+    config: &TunnelConfig,
+    endpoint: IpAddr,
+    use_resolver_file: bool,
+) -> Result<(), TunnelError> {
     let mtu = tunnel_mtu(endpoint);
     let address: IpAddr = config.address.parse().map_err(|_| internal_failure())?;
     let fwmark: u32 = network().fwmark.parse().map_err(|_| internal_failure())?;
@@ -354,8 +365,14 @@ fn tunnel_up(config: &TunnelConfig, endpoint: IpAddr) -> Result<(), TunnelError>
         dns: config.dns.clone(),
     };
     match network_manager::activate(paths::get().layout, managed) {
+        Ok(()) if use_resolver_file && !dns::wait_for_tunnel_servers(&config.dns) => {
+            return Err(dns_unavailable());
+        }
         Ok(()) => {}
         Err(network_manager::ActivationError::Failed) => return Err(internal_failure()),
+        Err(network_manager::ActivationError::Unavailable) if use_resolver_file => {
+            return Err(dns_unavailable());
+        }
         Err(network_manager::ActivationError::Unavailable) => {
             create_tunnel(config, endpoint, mtu)?;
         }
@@ -368,6 +385,13 @@ fn tunnel_up(config: &TunnelConfig, endpoint: IpAddr) -> Result<(), TunnelError>
         NFT,
         &["-f", "-"],
         tunnel_ruleset(network(), config.address_family, &config.address).as_bytes(),
+    )
+}
+
+fn dns_unavailable() -> TunnelError {
+    TunnelError(
+        "dns_unavailable",
+        "The system DNS configuration could not be used for VPN DNS. See the Debian DNS troubleshooting instructions.",
     )
 }
 

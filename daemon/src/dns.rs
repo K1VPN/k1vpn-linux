@@ -15,6 +15,7 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 /// `AF_INET` and `AF_INET6`, as systemd-resolved expects them.
 const AF_INET: i32 = 2;
 const AF_INET6: i32 = 10;
+const SERVICE: &str = "org.freedesktop.resolve1";
 
 fn encode(servers: &[IpAddr]) -> Vec<(i32, Vec<u8>)> {
     servers
@@ -30,7 +31,7 @@ async fn set_link_dns(index: i32, servers: Vec<(i32, Vec<u8>)>) -> zbus::Result<
     let connection = Connection::system().await?;
     let resolved = Proxy::new(
         &connection,
-        "org.freedesktop.resolve1",
+        SERVICE,
         "/org/freedesktop/resolve1",
         "org.freedesktop.resolve1.Manager",
     )
@@ -47,19 +48,30 @@ async fn set_link_dns(index: i32, servers: Vec<(i32, Vec<u8>)>) -> zbus::Result<
         .await
 }
 
-/// Applies `servers` to the link with `index`. Errors are logged here, since
-/// clients only ever receive a generic failure.
-pub fn apply(index: u32, servers: &[IpAddr]) -> Result<(), ()> {
-    let index = i32::try_from(index).map_err(|_| ())?;
-    let servers = encode(servers);
+async fn check_service() -> zbus::Result<()> {
+    let connection = Connection::system().await?;
+    let bus = zbus::fdo::DBusProxy::new(&connection).await?;
+    let name = zbus::names::BusName::try_from(SERVICE)?;
+    if bus.name_has_owner(name).await? {
+        Ok(())
+    } else {
+        Err(zbus::Error::Failure(
+            "systemd-resolved is not running".into(),
+        ))
+    }
+}
+
+fn run_dns_request(
+    request: impl std::future::Future<Output = zbus::Result<()>> + Send + 'static,
+) -> Result<(), ()> {
     let (sender, receiver) = mpsc::sync_channel(1);
     thread::spawn(move || {
-        let _ = sender.send(zbus::block_on(set_link_dns(index, servers)));
+        let _ = sender.send(zbus::block_on(request));
     });
     match receiver.recv_timeout(TIMEOUT) {
         Ok(Ok(())) => Ok(()),
         Ok(Err(error)) => {
-            eprintln!("k1vpnd: systemd-resolved rejected the tunnel DNS: {error}");
+            eprintln!("k1vpnd: systemd-resolved request failed: {error}");
             Err(())
         }
         Err(_) => {
@@ -67,6 +79,67 @@ pub fn apply(index: u32, servers: &[IpAddr]) -> Result<(), ()> {
             Err(())
         }
     }
+}
+
+pub fn check_available() -> Result<(), ()> {
+    run_dns_request(check_service())
+}
+
+pub fn uses_system_stub() -> bool {
+    std::fs::canonicalize("/etc/resolv.conf").is_ok_and(|path| {
+        path == std::path::Path::new("/run/systemd/resolve/stub-resolv.conf")
+            || path == std::path::Path::new("/usr/lib/systemd/resolv.conf")
+    })
+}
+
+pub fn uses_network_manager_file() -> bool {
+    let Ok(contents) = std::fs::read_to_string("/etc/resolv.conf") else {
+        return false;
+    };
+    std::fs::read_to_string("/run/NetworkManager/resolv.conf")
+        .is_ok_and(|managed| managed == contents)
+        && nameservers(&contents).any(|server| server.parse::<IpAddr>().is_ok())
+}
+
+/// Accept the resolver file only after NetworkManager has published VPN DNS
+/// and removed any competing nameservers. It may publish asynchronously.
+pub fn wait_for_tunnel_servers(servers: &[String]) -> bool {
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if std::fs::read_to_string("/etc/resolv.conf")
+            .is_ok_and(|contents| has_only_tunnel_servers(&contents, servers))
+        {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn nameservers(contents: &str) -> impl Iterator<Item = &str> {
+    contents.lines().filter_map(|line| {
+        let mut words = line.split_whitespace();
+        (words.next()? == "nameserver").then_some(words.next().unwrap_or_default())
+    })
+}
+
+fn has_only_tunnel_servers(contents: &str, servers: &[String]) -> bool {
+    let mut nameservers = nameservers(contents).peekable();
+    nameservers.peek().is_some()
+        && nameservers.all(|server| {
+            server.parse::<IpAddr>().is_ok_and(|address| {
+                servers
+                    .iter()
+                    .any(|vpn| vpn.parse::<IpAddr>() == Ok(address))
+            })
+        })
+}
+
+pub fn apply(index: u32, servers: &[IpAddr]) -> Result<(), ()> {
+    let index = i32::try_from(index).map_err(|_| ())?;
+    run_dns_request(set_link_dns(index, encode(servers)))
 }
 
 #[cfg(test)]
@@ -79,5 +152,20 @@ mod tests {
         assert_eq!(values[0], (AF_INET, vec![10, 0, 0, 1]));
         assert_eq!(values[1].0, AF_INET6);
         assert_eq!(values[1].1.len(), 16);
+    }
+
+    #[test]
+    fn rejects_missing_or_competing_nameservers() {
+        let servers = ["10.0.0.1".into(), "fd00::1".into()];
+        assert!(has_only_tunnel_servers(
+            "# Managed\nnameserver fd00:0::1\n",
+            &servers
+        ));
+        assert!(!has_only_tunnel_servers("# Empty\n", &servers));
+        assert!(!has_only_tunnel_servers("nameserver\n", &servers));
+        assert!(!has_only_tunnel_servers(
+            "nameserver 10.0.0.1\nnameserver 1.1.1.1\n",
+            &servers
+        ));
     }
 }

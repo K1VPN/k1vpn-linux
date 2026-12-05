@@ -28,6 +28,7 @@ const MANAGER_PATH: &str = "/org/freedesktop/NetworkManager";
 const MANAGER_INTERFACE: &str = "org.freedesktop.NetworkManager";
 const ACTIVE_INTERFACE: &str = "org.freedesktop.NetworkManager.Connection.Active";
 const DEVICE_INTERFACE: &str = "org.freedesktop.NetworkManager.Device";
+const DNS_MANAGER: &str = "org.freedesktop.NetworkManager.DnsManager";
 const CONNECTION_NAME: &str = "K1VPN";
 /// `NM_ACTIVE_CONNECTION_STATE_ACTIVATED` and `_DEACTIVATED`.
 const ACTIVATED: u32 = 2;
@@ -109,6 +110,26 @@ fn manager(connection: &Connection) -> zbus::Result<Proxy<'static>> {
         MANAGER_PATH,
         MANAGER_INTERFACE,
     ))
+}
+
+/// The standard Debian desktop lets NetworkManager publish the active DNS
+/// servers directly in resolv.conf. Ignore unmanaged or caching backends.
+pub fn manages_resolver_file() -> bool {
+    matches!(
+        bounded(CALL_TIMEOUT, || {
+            let connection = block_on(Connection::system())?;
+            let dns = block_on(Proxy::new(
+                &connection,
+                SERVICE,
+                "/org/freedesktop/NetworkManager/DnsManager",
+                DNS_MANAGER,
+            ))?;
+            let mode: String = block_on(dns.get_property("Mode"))?;
+            let manager: String = block_on(dns.get_property("RcManager"))?;
+            Ok(mode == "default" && matches!(manager.as_str(), "symlink" | "file"))
+        }),
+        Some(Ok(true))
+    )
 }
 
 fn address_settings<'a>(address: IpAddr, dns: &'a [String]) -> HashMap<&'static str, Variant<'a>> {
